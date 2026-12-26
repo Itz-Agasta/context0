@@ -164,7 +164,7 @@ export class HNSW<M = unknown> {
 				ep = W.map((e) => [e[0], e[1]] as Node);
 
 				// Select the best neighbors using Algorithm 4 (neighbor selection heuristic)
-				const neighbors = this.select_neighbors(q, W, l_c);
+				const neighbors = await this.select_neighbors(q, W, l_c);
 				const indices = neighbors.map(([, idx]) => idx);
 				const nodes = await this.db.get_neighbors(l_c, indices);
 
@@ -187,7 +187,7 @@ export class HNSW<M = unknown> {
 					// If neighbor has too many connections, prune to the best ones
 					if (eConn.length > M) {
 						// Use neighbor selection heuristic to keep only the best connections
-						const eNewConn = this.select_neighbors(
+						const eNewConn = await this.select_neighbors(
 							await this.db.get_point(e[1]),
 							eConn,
 							l_c,
@@ -330,22 +330,22 @@ export class HNSW<M = unknown> {
 	}
 
 	/**
-	 * Selects the best neighbors from a candidate set using a simple heuristic.
+	 * Selects diverse neighbors from a candidate set.
 	 *
-	 * This implements Algorithm 4 from the HNSW paper (Simple heuristic for selecting neighbors).
+	 * This implements Algorithm 4 from the HNSW paper (heuristic neighbor selection).
 	 * The goal is to select diverse, high-quality connections that:
 	 * 1. Are close to the query point
 	 * 2. Provide good graph connectivity
 	 * 3. Don't create redundant paths
 	 *
 	 * The algorithm works by:
-	 * 1. Always preferring closer neighbors first (greedy selection)
-	 * 2. Optionally keeping some pruned connections to maintain graph connectivity
+	 * 1. Visiting candidates from closest to furthest
+	 * 2. Keeping a candidate only if it is closer to q than to every neighbor already kept.
+	 *    Otherwise it is reachable through that neighbor, and the slot is better spent on
+	 *    a link that leads somewhere else (e.g. to another cluster)
+	 * 3. Optionally filling the remaining slots with the closest discarded candidates
 	 *
-	 * This is a simplified version of the neighbor selection heuristic. The paper also
-	 * describes a more complex "extended heuristic" (Algorithm 4*) that considers
-	 * the distance between candidates to avoid clustering, but this implementation
-	 * uses the simpler approach for performance.
+	 * The paper's extendCandidates option is not implemented.
 	 *
 	 * @param q The query point (either a new point being inserted or existing point being pruned)
 	 * @param C Candidate neighbors with their distances: [distance, point_id]
@@ -358,20 +358,20 @@ export class HNSW<M = unknown> {
 	 * ```typescript
 	 * // Select best neighbors for a point in layer 1
 	 * const candidates = [[0.1, 5], [0.2, 10], [0.15, 8], [0.3, 15]];
-	 * const selected = hnsw.select_neighbors(queryPoint, candidates, 1, true);
-	 * // Returns: [[0.1, 5], [0.15, 8]] (assuming M=2)
+	 * const selected = await hnsw.select_neighbors(queryPoint, candidates, 1, true);
+	 * // Returns at most M nodes. Point 8 is skipped in favor of 10 if it sits right next to 5.
 	 * ```
 	 *
 	 * @see https://arxiv.org/pdf/1603.09320.pdf Algorithm 4 (page 9)
 	 */
-	select_neighbors(
+	async select_neighbors(
 		q: Point,
 		C: Node[],
 		l_c: number,
 		keepPrunedConnections = true,
-	) {
-		// Priority queue for selected neighbors (min-heap by distance)
-		const R = new NodeHeap();
+	): Promise<Node[]> {
+		// Selected neighbors, closest first
+		const R: Node[] = [];
 		// Working copy of candidates (min-heap by distance)
 		const W = new NodeHeap(C);
 		// Maximum connections allowed for this layer
@@ -380,21 +380,22 @@ export class HNSW<M = unknown> {
 		// Queue for discarded candidates (for potential reuse if keepPrunedConnections=true)
 		const W_d = new NodeHeap();
 
-		// PHASE 1: Greedy selection of closest neighbors
+		// Candidate vectors, needed to measure distances between candidates
+		const ids = C.map(([, id]) => id);
+		const vectors = await this.db.get_points(ids);
+		const points = new Map(ids.map((id, i) => [id, vectors[i]]));
+		const kept: Point[] = [];
+
+		// PHASE 1: Greedy selection of close but diverse neighbors
 		while (W.length > 0 && R.length < M) {
 			const e = W.pop(); // Get closest remaining candidate
 			if (!e) break; // Safety check for empty heap
 
-			const r_top = R.top(1)[0] as Node | undefined; // Current closest selected neighbor
-
-			// Select this candidate if:
-			// 1. No neighbors selected yet (R is empty), OR
-			// 2. This candidate is closer to query than our current closest selected neighbor
-			//
-			// Note: This is the "simple heuristic" - it just picks closest neighbors greedily
-			// The "extended heuristic" would also consider distances between candidates
-			if (R.length === 0 || (r_top && e[0] < r_top[0])) {
+			// Keep e only if it is closer to q than to any neighbor kept so far
+			const point = points.get(e[1]) as Point;
+			if (kept.every((r) => e[0] < cosine_distance(point, r))) {
 				R.push([e[0], e[1]]);
+				kept.push(point);
 			} else {
 				// Candidate was not selected, save it for potential later use
 				W_d.push([e[0], e[1]]);
@@ -413,7 +414,7 @@ export class HNSW<M = unknown> {
 			}
 		}
 
-		return R.heapArray;
+		return R;
 	}
 
 	/**

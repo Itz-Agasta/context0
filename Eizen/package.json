@@ -26,6 +26,7 @@
   ],
   "scripts": {
     "build": "tsdown",
+    "test": "tsx --test test/*.test.ts",
     "dev": "tsx src/index.ts",
     "check": "biome check --write .",
     "check:ci": "biome check .",
